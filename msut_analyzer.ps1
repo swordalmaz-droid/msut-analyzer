@@ -13,13 +13,20 @@ $inv = [System.Globalization.CultureInfo]::InvariantCulture
 $defaultCsv = if ($CsvPath -and (Test-Path $CsvPath)) { (Resolve-Path $CsvPath).Path } else { Join-Path $PSScriptRoot "sample_msut_log.csv" }
 $reportPath = Join-Path $PSScriptRoot "msut_report.txt"
 
-function Get-DefaultConfig {
+$PRESETS = @{
+    "1" = @{ Name = "Стандартный (учебный)";       SlipThresholdKmh = 2.5; ImbalancePct = 10.0; OilWarnC = 90.0; WaterWarnC = 92.0; TrendSteps = 3 }
+    "2" = @{ Name = "Строгий (раннее предупрежд.)"; SlipThresholdKmh = 1.8; ImbalancePct = 7.0;  OilWarnC = 86.0; WaterWarnC = 88.0; TrendSteps = 2 }
+    "3" = @{ Name = "Критический (только сильные)"; SlipThresholdKmh = 5.0; ImbalancePct = 15.0; OilWarnC = 93.0; WaterWarnC = 94.0; TrendSteps = 3 }
+}
+
+function Copy-Cfg($src) {
     return @{
-        SlipThresholdKmh = 2.5
-        ImbalancePct     = 10.0
-        OilWarnC         = 90.0
-        WaterWarnC       = 92.0
-        TrendSteps       = 3
+        Name             = $src.Name
+        SlipThresholdKmh = $src.SlipThresholdKmh
+        ImbalancePct     = $src.ImbalancePct
+        OilWarnC         = $src.OilWarnC
+        WaterWarnC       = $src.WaterWarnC
+        TrendSteps       = $src.TrendSteps
     }
 }
 
@@ -31,6 +38,23 @@ function Parse-Num([string]$s, [double]$fallback) {
         return $val
     }
     return $fallback
+}
+
+function Clear-ScreenSafe {
+    if (-not $NoMenu -and -not [Console]::IsOutputRedirected) {
+        try { Clear-Host } catch {}
+    } else {
+        Write-Host ""
+        Write-Host "====================================================" -ForegroundColor DarkGray
+    }
+}
+
+function Show-Header([string]$sourceName, [int]$rowCount) {
+    Write-Host "====================================================" -ForegroundColor Cyan
+    Write-Host "  Анализатор параметров МСУ-Т" -ForegroundColor White
+    Write-Host "  Файл: $sourceName ($rowCount отсчётов)" -ForegroundColor Gray
+    Write-Host "====================================================" -ForegroundColor Cyan
+    Write-Host ""
 }
 
 function Load-LogRows([string]$path) {
@@ -70,7 +94,6 @@ function Run-Analysis($rows, $cfg, [string]$sourceName) {
         $t = $r.time_s
         $oilTemps.Add($r.oil_temp_c)
 
-        # 1. Контроль боксования
         $d1 = [Math]::Abs($r.speed_axle1_kmh - $r.speed_ref_kmh)
         $d2 = [Math]::Abs($r.speed_axle2_kmh - $r.speed_ref_kmh)
         $dMax = [Math]::Max($d1, $d2)
@@ -79,7 +102,6 @@ function Run-Analysis($rows, $cfg, [string]$sourceName) {
             $slipEvents.Add([PSCustomObject]@{ Time = $t; Detail = "${axle}: +$([Math]::Round($dMax,1)) км/ч к эталону" })
         }
 
-        # 2. Контроль перекоса токов ТЭД
         $iAvg = ($r.ted1_current_a + $r.ted2_current_a) / 2.0
         if ($iAvg -gt 0) {
             $imbPct = ([Math]::Abs($r.ted1_current_a - $r.ted2_current_a) / $iAvg) * 100.0
@@ -88,7 +110,6 @@ function Run-Analysis($rows, $cfg, [string]$sourceName) {
             }
         }
 
-        # 3. Контроль перегрева (порог + тренд)
         $isRising = $false
         $n = $oilTemps.Count
         $ts = [int]$cfg.TrendSteps
@@ -105,12 +126,10 @@ function Run-Analysis($rows, $cfg, [string]$sourceName) {
     }
 
     $sb = New-Object System.Text.StringBuilder
-    $null = $sb.AppendLine("ОТЧЁТ АНАЛИЗАТОРА ПАРАМЕТРОВ МСУ-Т")
-    $null = $sb.AppendLine("==================================")
-    $null = $sb.AppendLine("Источник данных: $sourceName ($($rows.Count) отсчётов)")
+    $null = $sb.AppendLine("Режим: $($cfg.Name)")
     $null = $sb.AppendLine("Пороги: Δv >= $($cfg.SlipThresholdKmh) км/ч | ΔI/Iср >= $($cfg.ImbalancePct)% | T масла >= $($cfg.OilWarnC) C | T воды >= $($cfg.WaterWarnC) C | тренд $($cfg.TrendSteps) шага")
     $null = $sb.AppendLine("")
-    $null = $sb.AppendLine("1. БОКСОВАНИЕ КОЛЁСНЫХ ПАР: $(Format-Window $slipEvents)")
+    $null = $sb.AppendLine("1. БОКСОВАНИЕ: $(Format-Window $slipEvents)")
     foreach ($e in $slipEvents) { $null = $sb.AppendLine("   - t = $($e.Time) с: $($e.Detail)") }
     if ($slipEvents.Count -gt 0) { $null = $sb.AppendLine("   Рекомендация: проверить противобоксовочную защиту и подачу песка.") }
     $null = $sb.AppendLine("")
@@ -118,7 +137,7 @@ function Run-Analysis($rows, $cfg, [string]$sourceName) {
     foreach ($e in $imbEvents) { $null = $sb.AppendLine("   - t = $($e.Time) с: $($e.Detail)") }
     if ($imbEvents.Count -gt 0) { $null = $sb.AppendLine("   Рекомендация: проверить контакты, шунты и щёточно-коллекторный узел ТЭД.") }
     $null = $sb.AppendLine("")
-    $null = $sb.AppendLine("3. РОСТ ТЕМПЕРАТУРЫ (МАСЛО / ВОДА): $(Format-Window $heatEvents)")
+    $null = $sb.AppendLine("3. ПЕРЕГРЕВ (МАСЛО / ВОДА): $(Format-Window $heatEvents)")
     foreach ($e in $heatEvents) { $null = $sb.AppendLine("   - t = $($e.Time) с: $($e.Detail)") }
     if ($heatEvents.Count -gt 0) { $null = $sb.AppendLine("   Рекомендация: проверить охлаждение дизеля и ограничение мощности.") }
     $null = $sb.AppendLine("")
@@ -140,136 +159,180 @@ function Run-Analysis($rows, $cfg, [string]$sourceName) {
 function Show-Diff($prev, $curr) {
     if ($null -eq $prev) { return }
     Write-Host ""
-    Write-Host "ИЗМЕНЕНИЯ (БЫЛО -> СТАЛО):" -ForegroundColor Cyan
-    Write-Host ("  Отсчётов:   {0} -> {1}" -f $prev.TotalRows, $curr.TotalRows)
-    Write-Host ("  Боксование: {0} -> {1} отсч." -f $prev.SlipCount, $curr.SlipCount)
-    Write-Host ("  Перекос ТЭД: {0} -> {1} отсч." -f $prev.ImbCount,  $curr.ImbCount)
-    Write-Host ("  Перегрев:   {0} -> {1} отсч." -f $prev.HeatCount, $curr.HeatCount)
+    Write-Host ("БЫЛО -> СТАЛО:  отсч. {0}->{1} | боксов. {2}->{3} | перекос {4}->{5} | перегрев {6}->{7}" -f `
+        $prev.TotalRows, $curr.TotalRows, $prev.SlipCount, $curr.SlipCount, `
+        $prev.ImbCount, $curr.ImbCount, $prev.HeatCount, $curr.HeatCount) -ForegroundColor Cyan
 }
 
-function Save-Report([string]$text) {
+function Save-Report([string]$text, [string]$sourceName, [int]$rowCount) {
     $utf8 = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($reportPath, $text, $utf8)
-    Write-Host "Отчёт сохранён: $reportPath" -ForegroundColor Green
+    $hdr = "ОТЧЁТ АНАЛИЗАТОРА ПАРАМЕТРОВ МСУ-Т`r`nИсточник данных: $sourceName ($rowCount отсчётов)`r`n`r`n"
+    [System.IO.File]::WriteAllText($reportPath, ($hdr + $text), $utf8)
 }
 
-# Инициализация
-$cfg = Get-DefaultConfig
+function Prompt-Preset {
+    Write-Host "Выберите пресет порогов:" -ForegroundColor Yellow
+    Write-Host "  1 - Стандартный  (Δv>=2.5, ΔI>=10%, масло>=90, вода>=92, тренд 3)"
+    Write-Host "  2 - Строгий      (Δv>=1.8, ΔI>=7%,  масло>=86, вода>=88, тренд 2)"
+    Write-Host "  3 - Критический  (Δv>=5.0, ΔI>=15%, масло>=93, вода>=94, тренд 3)"
+    $k = (Read-Host "Пресет (1-3)").Trim()
+    if ($PRESETS.ContainsKey($k)) { return (Copy-Cfg $PRESETS[$k]) }
+    return $null
+}
+
+function Prompt-CustomCfg($baseCfg) {
+    $c = Copy-Cfg $baseCfg
+    $c.Name = "Свои параметры"
+    Write-Host "Введите свои пороги (Enter — оставить указанное значение):" -ForegroundColor Yellow
+    $c.SlipThresholdKmh = Parse-Num (Read-Host "  Δv боксования, км/ч [$($c.SlipThresholdKmh)]") $c.SlipThresholdKmh
+    $c.ImbalancePct     = Parse-Num (Read-Host "  Перекос токов ТЭД, % [$($c.ImbalancePct)]")     $c.ImbalancePct
+    $c.OilWarnC         = Parse-Num (Read-Host "  Порог T масла, C [$($c.OilWarnC)]")             $c.OilWarnC
+    $c.WaterWarnC       = Parse-Num (Read-Host "  Порог T воды, C [$($c.WaterWarnC)]")            $c.WaterWarnC
+    $c.TrendSteps       = [int](Parse-Num (Read-Host "  Шагов роста для тренда [$($c.TrendSteps)]") $c.TrendSteps)
+    return $c
+}
+
+# --- Инициализация ---
 $currentCsv = $defaultCsv
 $sourceName = [System.IO.Path]::GetFileName($currentCsv)
 $rows = Load-LogRows $currentCsv
-$result = Run-Analysis $rows $cfg $sourceName
-Write-Host $result.Text
-Save-Report $result.Text
+$cfg = Copy-Cfg $PRESETS["1"]
 
-if ($NoMenu) { exit 0 }
+# Автоматический режим (без меню)
+if ($NoMenu) {
+    $res = Run-Analysis $rows $cfg $sourceName
+    Write-Host $res.Text
+    Save-Report $res.Text $sourceName $rows.Count
+    exit 0
+}
 
-# Интерактивный цикл
-while ($true) {
-    Write-Host ""
-    Write-Host "----------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "ЧТО СДЕЛАТЬ ДАЛЬШЕ?" -ForegroundColor Yellow
-    Write-Host "  1 - Изменить пороги диагностики (пересчитать и сравнить)"
-    Write-Host "  2 - Добавить свой отсчёт (проверить реакцию на новые параметры)"
+# --- Стартовый экран (без готовых расчётов!) ---
+$result = $null
+while ($null -eq $result) {
+    Clear-ScreenSafe
+    Show-Header $sourceName $rows.Count
+    Write-Host "Задайте параметры анализа перед расчётом:" -ForegroundColor Yellow
+    Write-Host "  1 - Выбрать готовый пресет порогов"
+    Write-Host "  2 - Ввести свои пороги вручную"
     Write-Host "  3 - Загрузить другой CSV-файл"
-    Write-Host "  4 - Сбросить пороги и данные к исходным"
-    Write-Host "  5 - Сохранить текущий отчёт в msut_report.txt"
     Write-Host "  0 - Выход"
-    $choice = Read-Host "Выберите пункт (0-5)"
+    $startChoice = (Read-Host "Выберите пункт (0-3)").Trim()
 
-    switch ($choice.Trim()) {
+    switch ($startChoice) {
         "1" {
-            $prev = $result
-            Write-Host ""
-            Write-Host "Введите новые пороги (Enter — оставить текущее значение):" -ForegroundColor Cyan
-            $cfg.SlipThresholdKmh = Parse-Num (Read-Host "  Δv боксования, км/ч [$($cfg.SlipThresholdKmh)]") $cfg.SlipThresholdKmh
-            $cfg.ImbalancePct     = Parse-Num (Read-Host "  Перекос токов ТЭД, % [$($cfg.ImbalancePct)]")     $cfg.ImbalancePct
-            $cfg.OilWarnC         = Parse-Num (Read-Host "  Порог T масла, C [$($cfg.OilWarnC)]")             $cfg.OilWarnC
-            $cfg.WaterWarnC       = Parse-Num (Read-Host "  Порог T воды, C [$($cfg.WaterWarnC)]")            $cfg.WaterWarnC
-            $cfg.TrendSteps       = [int](Parse-Num (Read-Host "  Шагов роста для тренда [$($cfg.TrendSteps)]") $cfg.TrendSteps)
-
-            $result = Run-Analysis $rows $cfg $sourceName
-            Write-Host ""
-            Write-Host $result.Text
-            Show-Diff $prev $result
+            Clear-ScreenSafe
+            Show-Header $sourceName $rows.Count
+            $chosen = Prompt-Preset
+            if ($null -ne $chosen) {
+                $cfg = $chosen
+                $result = Run-Analysis $rows $cfg $sourceName
+            }
         }
         "2" {
-            $prev = $result
-            $nextTime = if ($rows.Count -gt 0) { $rows[$rows.Count - 1].time_s + 5 } else { 0 }
-            Write-Host ""
-            Write-Host "Новый контрольный отсчёт (Enter — подставить значение по умолчанию):" -ForegroundColor Cyan
-            $tIn   = [int](Parse-Num (Read-Host "  Время, с [$nextTime]") $nextTime)
-            $vRef  = Parse-Num (Read-Host "  Эталонная скорость, км/ч [45]") 45
-            $v1    = Parse-Num (Read-Host "  Скорость оси 1, км/ч [$vRef]") $vRef
-            $v2    = Parse-Num (Read-Host "  Скорость оси 2, км/ч [$vRef]") $vRef
-            $i1    = Parse-Num (Read-Host "  Ток ТЭД1, А [500]") 500
-            $i2    = Parse-Num (Read-Host "  Ток ТЭД2, А [500]") 500
-            $tOil  = Parse-Num (Read-Host "  Температура масла, C [82]") 82
-            $tWat  = Parse-Num (Read-Host "  Температура воды, C [84]") 84
+            Clear-ScreenSafe
+            Show-Header $sourceName $rows.Count
+            $cfg = Prompt-CustomCfg $cfg
+            $result = Run-Analysis $rows $cfg $sourceName
+        }
+        "3" {
+            $newPath = (Read-Host "Путь к CSV (или перетащите файл сюда)").Trim().Trim('"')
+            if ($newPath -and (Test-Path $newPath)) {
+                $loaded = Load-LogRows $newPath
+                if ($loaded.Count -gt 0) {
+                    $currentCsv = (Resolve-Path $newPath).Path
+                    $sourceName = [System.IO.Path]::GetFileName($currentCsv)
+                    $rows = $loaded
+                }
+            } else {
+                Write-Host "Файл не найден." -ForegroundColor Red
+                Start-Sleep -Milliseconds 900
+            }
+        }
+        "0" { exit 0 }
+    }
+}
 
+# --- Рабочий цикл с очисткой экрана ---
+$prev = $null
+$statusMsg = ""
+while ($true) {
+    Clear-ScreenSafe
+    Show-Header $sourceName $rows.Count
+    Write-Host $result.Text
+    Show-Diff $prev $result
+    if ($statusMsg) {
+        Write-Host ""
+        Write-Host $statusMsg -ForegroundColor Green
+        $statusMsg = ""
+    }
+
+    Write-Host ""
+    Write-Host "----------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host "  1 - Сменить пресет   2 - Свои пороги   3 - Добавить отсчёт"
+    Write-Host "  4 - Другой CSV       5 - Сохранить     0 - Выход"
+    $choice = (Read-Host "Действие (0-5)").Trim()
+
+    switch ($choice) {
+        "1" {
+            Clear-ScreenSafe
+            Show-Header $sourceName $rows.Count
+            $chosen = Prompt-Preset
+            if ($null -ne $chosen) {
+                $prev = $result
+                $cfg = $chosen
+                $result = Run-Analysis $rows $cfg $sourceName
+            }
+        }
+        "2" {
+            Clear-ScreenSafe
+            Show-Header $sourceName $rows.Count
+            $prev = $result
+            $cfg = Prompt-CustomCfg $cfg
+            $result = Run-Analysis $rows $cfg $sourceName
+        }
+        "3" {
+            Clear-ScreenSafe
+            Show-Header $sourceName $rows.Count
+            $nextTime = if ($rows.Count -gt 0) { $rows[$rows.Count - 1].time_s + 5 } else { 0 }
+            Write-Host "Новый контрольный отсчёт (Enter — по умолчанию):" -ForegroundColor Yellow
+            $tIn  = [int](Parse-Num (Read-Host "  Время, с [$nextTime]") $nextTime)
+            $vRef = Parse-Num (Read-Host "  Эталон скорости, км/ч [45]") 45
+            $v1   = Parse-Num (Read-Host "  Скорость оси 1, км/ч [$vRef]") $vRef
+            $v2   = Parse-Num (Read-Host "  Скорость оси 2, км/ч [$vRef]") $vRef
+            $i1   = Parse-Num (Read-Host "  Ток ТЭД1, А [500]") 500
+            $i2   = Parse-Num (Read-Host "  Ток ТЭД2, А [500]") 500
+            $tOil = Parse-Num (Read-Host "  Температура масла, C [82]") 82
+            $tWat = Parse-Num (Read-Host "  Температура воды, C [84]") 84
+            $prev = $result
             $rows.Add([PSCustomObject]@{
-                time_s          = $tIn
-                speed_ref_kmh   = $vRef
-                speed_axle1_kmh = $v1
-                speed_axle2_kmh = $v2
-                diesel_rpm      = 700
-                gen_voltage_v   = 520
-                ted1_current_a  = $i1
-                ted2_current_a  = $i2
-                oil_temp_c      = $tOil
-                water_temp_c    = $tWat
+                time_s = $tIn; speed_ref_kmh = $vRef; speed_axle1_kmh = $v1; speed_axle2_kmh = $v2
+                diesel_rpm = 700; gen_voltage_v = 520; ted1_current_a = $i1; ted2_current_a = $i2
+                oil_temp_c = $tOil; water_temp_c = $tWat
             })
             $sourceName = "$([System.IO.Path]::GetFileName($currentCsv)) + ручной ввод"
             $result = Run-Analysis $rows $cfg $sourceName
-            Write-Host ""
-            Write-Host $result.Text
-            Show-Diff $prev $result
-        }
-        "3" {
-            $newPath = (Read-Host "Введите путь к CSV или перетащите файл сюда").Trim().Trim('"')
-            if ($newPath -and (Test-Path $newPath)) {
-                try {
-                    $prev = $result
-                    $loaded = Load-LogRows $newPath
-                    if ($loaded.Count -eq 0) {
-                        Write-Host "Файл пустой или не содержит строк." -ForegroundColor Red
-                    } else {
-                        $currentCsv = (Resolve-Path $newPath).Path
-                        $sourceName = [System.IO.Path]::GetFileName($currentCsv)
-                        $rows = $loaded
-                        $result = Run-Analysis $rows $cfg $sourceName
-                        Write-Host ""
-                        Write-Host $result.Text
-                        Show-Diff $prev $result
-                    }
-                } catch {
-                    Write-Host "Ошибка чтения CSV: $($_.Exception.Message)" -ForegroundColor Red
-                }
-            } else {
-                Write-Host "Файл не найден: $newPath" -ForegroundColor Red
-            }
         }
         "4" {
-            $prev = $result
-            $cfg = Get-DefaultConfig
-            $currentCsv = $defaultCsv
-            $sourceName = [System.IO.Path]::GetFileName($currentCsv)
-            $rows = Load-LogRows $currentCsv
-            $result = Run-Analysis $rows $cfg $sourceName
-            Write-Host ""
-            Write-Host "Параметры и исходный файл сброшены." -ForegroundColor Green
-            Write-Host $result.Text
-            Show-Diff $prev $result
+            $newPath = (Read-Host "Путь к CSV (или перетащите файл сюда)").Trim().Trim('"')
+            if ($newPath -and (Test-Path $newPath)) {
+                $loaded = Load-LogRows $newPath
+                if ($loaded.Count -gt 0) {
+                    $prev = $result
+                    $currentCsv = (Resolve-Path $newPath).Path
+                    $sourceName = [System.IO.Path]::GetFileName($currentCsv)
+                    $rows = $loaded
+                    $result = Run-Analysis $rows $cfg $sourceName
+                } else {
+                    $statusMsg = "Ошибка: файл пуст."
+                }
+            } else {
+                $statusMsg = "Файл не найден."
+            }
         }
         "5" {
-            Save-Report $result.Text
+            Save-Report $result.Text $sourceName $rows.Count
+            $statusMsg = "Отчёт сохранён в: $reportPath"
         }
-        "0" {
-            Write-Host "Выход."
-            exit 0
-        }
-        default {
-            Write-Host "Введите цифру от 0 до 5." -ForegroundColor Red
-        }
+        "0" { exit 0 }
     }
 }
