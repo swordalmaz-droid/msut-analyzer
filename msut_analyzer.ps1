@@ -1,9 +1,15 @@
 ﻿# Анализатор параметров МСУ-Т (модельный прототип для проверки алгоритма)
-# Запуск: powershell -ExecutionPolicy Bypass -File msut_analyzer\msut_analyzer.ps1
+# Запуск: двойной клик по run_analyzer.bat или:
+#   powershell -ExecutionPolicy Bypass -File msut_analyzer\msut_analyzer.ps1 [-CsvPath путь\к\файлу.csv]
+param(
+    [string]$CsvPath = ""
+)
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$csvPath = Join-Path $PSScriptRoot "sample_msut_log.csv"
+$csvPath = if ($CsvPath -and (Test-Path $CsvPath)) { (Resolve-Path $CsvPath).Path } else { Join-Path $PSScriptRoot "sample_msut_log.csv" }
 $reportPath = Join-Path $PSScriptRoot "msut_report.txt"
+$csvName = [System.IO.Path]::GetFileName($csvPath)
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 # Пороги диагностики (учебные/модельные значения для демонстрации алгоритма)
@@ -73,7 +79,7 @@ function Format-Window($events) {
 $sb = New-Object System.Text.StringBuilder
 $null = $sb.AppendLine("ОТЧЁТ АНАЛИЗАТОРА ПАРАМЕТРОВ МСУ-Т (МОДЕЛЬНЫЙ ТЕСТ)")
 $null = $sb.AppendLine("=====================================================")
-$null = $sb.AppendLine("Источник данных: sample_msut_log.csv (синтетический набор, $($rows.Count) отсчётов, шаг 5 с)")
+$null = $sb.AppendLine("Источник данных: $csvName (синтетический/входной набор, $($rows.Count) отсчётов)")
 $null = $sb.AppendLine("Пороги: Δv >= $SLIP_THRESHOLD_KMH км/ч | ΔI/Iср >= $IMBALANCE_PCT% | T масла >= $OIL_WARN_C C | T воды >= $WATER_WARN_C C")
 $null = $sb.AppendLine("")
 $null = $sb.AppendLine("1. БОКСОВАНИЕ КОЛЁСНЫХ ПАР: $(Format-Window $slipEvents)")
